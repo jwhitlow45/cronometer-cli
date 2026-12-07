@@ -212,10 +212,6 @@ def get_servings_body(policy_hash: str, nonce: str, user_id: str, day: date) -> 
     )
 
 
-def get_food_body(policy_hash: str, nonce: str, food_id: str) -> str:
-    return f"7|0|7|{MODULE_BASE}|{policy_hash}|{SERVICE}|getFood|{STRING_TYPE}|I|{nonce}|1|2|3|4|2|5|6|7|{food_id}|"
-
-
 def string_table(response: str) -> list[str]:
     """The strings a GWT-RPC response refers to, which it sends as its last JSON array."""
     try:
@@ -229,56 +225,28 @@ def reading_tokens(response: str) -> list[str]:
     return response[len("//OK[") : response.rfind(',["')].split(",")[::-1]
 
 
-def class_ref(table: list[str], class_name: str) -> str | None:
-    """The ref a response uses for a class, such as Measure for com.cronometer.shared.foods.models.Measure/1979099908."""
-    return next((str(i + 1) for i, name in enumerate(table) if name.rsplit(".", 1)[-1].startswith(class_name + "/")), None)
+def food_from(data: dict, food_id: str) -> dict:
+    """Read a food's English name, serving sizes, and nutrients per 100 g from the website's food data.
 
-
-def food_from(response: str, food_id: str) -> dict:
-    """Read a food's English name, serving sizes, and nutrients per 100 g from a getFood response.
-
-    In reading order, a serving size (class Measure, or DerivedMeasure for
-    generic sizes like cup and ml) is its class ref, then its amount, a flag,
-    the food id, a flag, its own id, its volume in ml, and its name. The volume
-    is 0 when the food has none, and otherwise a boxed number: a class ref and
-    the value. The weight in grams is the next decimal number after the name. A
-    nutrient is its class ref, then its amount per 100 g, then its nutrient id.
-    A translation of the food's name is its class ref, then a Language (class
-    ref, code, English name, icon, native name), then the translated name.
+    A serving size's weight in grams is its value, and a volume size, such as
+    a can, also gives its ml.
     """
-    table = string_table(response)
-    tokens = reading_tokens(response)
-    measure_refs = {class_ref(table, "Measure"), class_ref(table, "DerivedMeasure")} - {None}
-    nutrient_ref = class_ref(table, "Nutrient")
-    translation_ref, language_ref = class_ref(table, "Translation"), class_ref(table, "Language")
-    measures = []
     try:
-        for position, token in enumerate(tokens):
-            if token in measure_refs and tokens[position + 3] == food_id:
-                # A negative ref points back at a volume read earlier, which crono does not keep.
-                has_volume = tokens[position + 6] != "0" and not tokens[position + 6].startswith("-")
-                name_at = position + 8 if has_volume else position + 7
-                grams = next(float(value) for value in tokens[name_at + 1 :] if "." in value)
-                # Names typed in by users can carry stray spaces, such as "  bar".
-                amount, unit = float(tokens[position + 1]), " ".join(table[int(tokens[name_at]) - 1].split()) or "serving"
-                label = unit if amount == 1 else f"{amount:g} {unit}"
-                ml = float(tokens[position + 7]) if has_volume else None
-                # A serving size with no weight cannot be logged or shown as an amount.
-                if grams > 0:
-                    measures.append({"id": tokens[position + 5], "name": label, "amount": amount, "unit": unit, "grams": grams, "ml": ml})
-        nutrients = {
-            int(tokens[position + 2]): float(tokens[position + 1])
-            for position, token in enumerate(tokens)
-            if token == nutrient_ref and "." in tokens[position + 1]
-        }
-        english_names = [
-            table[int(tokens[position + 6]) - 1]
-            for position, token in enumerate(tokens)
-            if token == translation_ref and tokens[position + 1] == language_ref and table[int(tokens[position + 2]) - 1] == "en"
-        ]
-    except (ValueError, IndexError, StopIteration):
-        raise CronoError(f"Could not read food {food_id}: {response[:200]}") from None
-    return {"name": english_names[0] if english_names else None, "measures": measures, "nutrients": nutrients}
+        measures = []
+        for measure in data["measures"]:
+            # Names typed in by users can carry stray spaces, such as "  bar".
+            unit = " ".join(measure["name"].split()) or "serving"
+            amount, grams = float(measure["amount"]), float(measure["value"])
+            label = unit if amount == 1 else f"{amount:g} {unit}"
+            ml = float(measure["ml"]) if measure.get("ml") else None
+            # A serving size with no weight cannot be logged or shown as an amount.
+            if grams > 0:
+                measures.append({"id": str(measure["id"]), "name": label, "amount": amount, "unit": unit, "grams": grams, "ml": ml})
+        nutrients = {int(nutrient["id"]): float(nutrient["amount"]) for nutrient in data["nutrients"]}
+        english_name = next((translation["name"] for translation in data.get("translations", []) if translation.get("languageCode") == "en"), None)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise CronoError(f"Could not read food {food_id}.") from None
+    return {"name": english_name, "measures": measures, "nutrients": nutrients}
 
 
 def scaled(per_100_grams: dict[int, float], grams: float) -> dict[int, float]:
@@ -598,45 +566,46 @@ class Cronometer:
         params = urllib.parse.urlencode(
             {"query": query.upper(), "maxResults": limit, "sources": "All", "categoryId": 0, "selectedTab": "ALL", "type": "All"}
         )
-        for attempt in range(2):
-            try:
-                return json.loads(self.fetch(f"{SITE}/api/v3/user/{self.user_id}/food-search/string?{params}"))
-            except HttpError as error:
-                if attempt or error.code not in (401, 403):
-                    raise
-                self.login()
+        return self.api_get_logged_in(f"user/{self.user_id}/food-search/string?{params}")
+
+    def api_get(self, path: str):
+        """The JSON the website's REST API sends for a GET."""
+        text = self.fetch(f"{SITE}/api/v3/{path}")
+        try:
+            return json.loads(text)
+        except ValueError:
+            raise CronoError(f"Cronometer sent a reply crono cannot read: {text[:200]}") from None
+
+    def api_get_logged_in(self, path: str):
+        """api_get, logging in again once when the session has expired."""
+        try:
+            return self.api_get(path)
+        except HttpError as error:
+            if error.code not in (401, 403):
+                raise
+        self.login()
+        return self.api_get(path)
 
     def foods(self, food_ids: list[str]) -> dict[str, dict | None]:
         """Serving sizes and nutrients for each food, or None for a food Cronometer would not send.
 
-        The first food goes through rpc, which logs in again if the session
-        expired. The rest are fetched side by side so a search stays quick.
+        The first food is read on its own, logging in again if the session
+        expired. The rest are then fetched side by side, so a search stays
+        quick. Cronometer answers a food that no longer exists with HTTP 404,
+        so a failed read leaves only that food out.
         """
-        def read(food_id: str, response: str) -> dict | None:
+        def read(food_id: str, get) -> tuple[str, dict | None]:
             try:
-                return food_from(response, food_id) if response.startswith("//OK") else None
-            except CronoError:
-                return None
-
-        def fetch_food(food_id: str, body: str) -> tuple[str, dict | None]:
-            try:
-                return food_id, read(food_id, self.post_rpc(body))
+                return food_id, food_from(get(f"food/{food_id}"), food_id)
             except CronoError:
                 return food_id, None
 
         if not food_ids:
             return {}
         first, rest = food_ids[0], food_ids[1:]
-        try:
-            found = {first: read(first, self.rpc(lambda: get_food_body(self.policy_hash, self.nonce, first)))}
-        except HttpError:
-            raise
-        except CronoError:
-            found = {first: None}
-        # Bodies are built here, because reading the nonce while other threads store cookies is unsafe.
-        bodies = [get_food_body(self.policy_hash, self.nonce, food_id) for food_id in rest]
+        found = dict([read(first, self.api_get_logged_in)])
         with ThreadPoolExecutor(max_workers=8) as pool:
-            found.update(pool.map(fetch_food, rest, bodies))
+            found.update(pool.map(lambda food_id: read(food_id, self.api_get), rest))
         self.save()
         return found
 
