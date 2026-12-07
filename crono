@@ -242,11 +242,14 @@ def food_from(data: dict, food_id: str) -> dict:
             # A serving size with no weight cannot be logged or shown as an amount.
             if grams > 0:
                 measures.append({"id": str(measure["id"]), "name": label, "amount": amount, "unit": unit, "grams": grams, "ml": ml})
-        nutrients = {int(nutrient["id"]): float(nutrient["amount"]) for nutrient in data["nutrients"]}
-        english_name = next((translation["name"] for translation in data.get("translations", []) if translation.get("languageCode") == "en"), None)
+        # A nutrient with no amount is left out, rather than failing the whole food.
+        nutrients = {int(nutrient["id"]): float(nutrient["amount"]) for nutrient in data["nutrients"] if nutrient.get("amount") is not None}
+        translations = data.get("translations") or []
+        english_name = next((translation["name"] for translation in translations if translation.get("languageCode") == "en"), None)
     except (KeyError, TypeError, ValueError, AttributeError):
         raise CronoError(f"Could not read food {food_id}.") from None
-    return {"name": english_name, "measures": measures, "nutrients": nutrients}
+    # A food with no English translation still has its main name.
+    return {"name": english_name or data.get("name"), "measures": measures, "nutrients": nutrients}
 
 
 def scaled(per_100_grams: dict[int, float], grams: float) -> dict[int, float]:
@@ -592,22 +595,27 @@ class Cronometer:
         The first food is read on its own, logging in again if the session
         expired. The rest are then fetched side by side, so a search stays
         quick. Cronometer answers a food that no longer exists with HTTP 404,
-        so a failed read leaves only that food out.
+        so a failed read leaves only that food out, and the command carries on.
+        The first failure's reason goes to stderr, since without it a change on
+        Cronometer's side reads only as foods with no details.
         """
-        def read(food_id: str, get) -> tuple[str, dict | None]:
+        def read(food_id: str, get) -> tuple[str, dict | None, CronoError | None]:
             try:
-                return food_id, food_from(get(f"food/{food_id}"), food_id)
-            except CronoError:
-                return food_id, None
+                return food_id, food_from(get(f"food/{food_id}"), food_id), None
+            except CronoError as error:
+                return food_id, None, error
 
         if not food_ids:
             return {}
         first, rest = food_ids[0], food_ids[1:]
-        found = dict([read(first, self.api_get_logged_in)])
+        results = [read(first, self.api_get_logged_in)]
         with ThreadPoolExecutor(max_workers=8) as pool:
-            found.update(pool.map(lambda food_id: read(food_id, self.api_get), rest))
+            results += pool.map(lambda food_id: read(food_id, self.api_get), rest)
         self.save()
-        return found
+        errors = [error for _, _, error in results if error]
+        if errors:
+            print(style(f"Cronometer sent no details for {len(errors)} food{'s' if len(errors) > 1 else ''}: {errors[0]}", DIM), file=sys.stderr)
+        return {food_id: food for food_id, food, _ in results}
 
     def day_servings(self, day: date) -> list[dict]:
         response = self.rpc(lambda: get_servings_body(self.policy_hash, self.nonce, self.user_id, day))
